@@ -1478,9 +1478,20 @@ export function readDistroHeader(head: Uint8Array, size?: number): DistroHeader 
 	return { size: n, prefetch, background: bg > prefetch ? bg : 0, distro: str(head.subarray(32, 64)), image: str(head.subarray(64, 128)) };
 }
 
+/** HttpBaseOptions.keep's default. */
+const KEEP = 32 * 1024 * 1024;
+
 export interface HttpBaseOptions {
 	/** Fetch granularity (power of two), default 256 KiB. */
 	chunkSize?: number;
+	/**
+	 * How many bytes of chunks stay in memory, default 32 MiB, and at least
+	 * what the largest request, `prefetch` and `background` bring. Beyond it
+	 * the least recently read chunk goes, one that was read in full before
+	 * the others, as the guest caches what it reads. A chunk that is read
+	 * again is fetched again.
+	 */
+	keep?: number;
 	/**
 	 * Largest Range request after the prefetch, default 4 MiB. With
 	 * `cacheTurns` it is also the size of the aligned blocks that each have
@@ -1594,8 +1605,12 @@ export class HttpBase implements DiskBase {
 	identity = "";
 	chunkSize = 0;
 	maxChunks = 0;
-	/** Chunk index -> data. */
+	/** Chunk index -> data, the least recently read first. */
 	chunks: Map<number, Uint8Array> = new Map();
+	/** How many chunks stay (HttpBaseOptions.keep). */
+	#keep = Infinity;
+	/** How many bytes of a chunk were read. */
+	#read = new WeakMap<Uint8Array, number>();
 	/** Chunk index -> fetch in flight (a prefetched chunk: until its bytes arrived). */
 	pending: Map<number, Promise<void>> = new Map();
 	/** The background tier's chunks [c0, c1) and what starts it, until the first read in them (HttpBaseOptions.background). */
@@ -1616,7 +1631,7 @@ export class HttpBase implements DiskBase {
 	 * prefetch, if any, starts (see HttpBaseOptions.prefetch), and the
 	 * background tier waits for its turn (HttpBaseOptions.background).
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log }: HttpBaseOptions = {}): Promise<HttpBase> {
+	static async open(url: string, { chunkSize = 256 * 1024, keep = KEEP, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log }: HttpBaseOptions = {}): Promise<HttpBase> {
 		// The one request that asks the server (a cached copy is revalidated):
 		// its validator is what every later, cached response is held to.
 		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
@@ -1654,6 +1669,7 @@ export class HttpBase implements DiskBase {
 		const boot = n > 0 ? b.#prefetch(n, validator) : Promise.resolve();
 		const bg = background === false || (prefetch === false && background === undefined) ? 0
 			: Math.min(b.size, Math.max(0, background ?? b.header?.background ?? 0));
+		b.#keep = Math.ceil(Math.max(keep, maxRequest, n, bg) / chunkSize);
 		if (bg > n) void b.#background(n, bg, validator, boot);
 		return b;
 	}
@@ -1666,7 +1682,18 @@ export class HttpBase implements DiskBase {
 			this.#warm = null;
 			w.go();
 		}
-		const waits: Promise<void>[] = [];
+		// The read's chunks, held here: the first may be gone from `chunks` when the last comes.
+		const got: (Uint8Array | undefined)[] = [];
+		const take = (c: number) => {
+			const data = got[c - c0] = this.chunks.get(c);
+			if (data) {
+				this.chunks.delete(c);
+				this.chunks.set(c, data); // now the last to go
+				this.#read.set(data, (this.#read.get(data) ?? 0) + Math.min(off + len, (c + 1) * cs) - Math.max(off, c * cs));
+			}
+			return data;
+		};
+		const waits: Promise<unknown>[] = [];
 		const runs: [number, number][] = [];
 		let runStart = -1, miss = -1;
 		const flushRun = (end: number) => {
@@ -1674,9 +1701,9 @@ export class HttpBase implements DiskBase {
 			runStart = -1;
 		};
 		for (let c = c0; c <= c1; c++) {
-			if (this.chunks.has(c)) { flushRun(c); continue; }
+			if (take(c)) { flushRun(c); continue; }
 			const p = this.pending.get(c);
-			if (p) { flushRun(c); waits.push(p); continue; }
+			if (p) { flushRun(c); waits.push(p.then(() => take(c))); continue; }
 			if (runStart < 0) runStart = c;
 			if (miss < 0) miss = c;
 			if (c - runStart + 1 >= this.maxChunks || (c + 1) % this.#block === 0) flushRun(c + 1);
@@ -1689,27 +1716,24 @@ export class HttpBase implements DiskBase {
 			&& ahead[1] <= Math.min(last[0] + this.maxChunks, this.#blockEnd(last[0])));
 		for (const [a, e] of runs) {
 			this.#fetchRun(a, fold && e === last![1] ? ahead![1] : e, e);
-			for (let c = a; c < e; c++) waits.push(this.pending.get(c)!);
+			for (let c = a; c < e; c++) waits.push(this.pending.get(c)!.then(() => take(c)));
 		}
 		if (ahead && !fold) this.#fetchRun(ahead[0], ahead[1], ahead[0]);
 		const assemble = () => {
 			if (c0 === c1) {
 				const s = off - c0 * cs;
-				return this.chunks.get(c0)!.subarray(s, s + len);
+				return got[0]!.subarray(s, s + len);
 			}
 			const out = new Uint8Array(len);
 			for (let c = c0; c <= c1; c++) {
 				const s = Math.max(off, c * cs), e = Math.min(off + len, (c + 1) * cs);
-				out.set(this.chunks.get(c)!.subarray(s - c * cs, e - c * cs), s - off);
+				out.set(got[c - c0]!.subarray(s - c * cs, e - c * cs), s - off);
 			}
 			return out;
 		};
 		if (!waits.length) return assemble();
 		// A failed prefetch settles its chunks without data: read them again (lazily).
-		return Promise.all(waits).then(() => {
-			for (let c = c0; c <= c1; c++) if (!this.chunks.has(c)) return this.read(off, len);
-			return assemble();
-		});
+		return Promise.all(waits).then(() => got.includes(undefined) ? this.read(off, len) : assemble());
 	}
 
 	/** Check a response against the image open() saw: its size (`total`, if known) and, if given, its validator. */
@@ -1922,6 +1946,13 @@ export class HttpBase implements DiskBase {
 			data = full;
 		}
 		this.chunks.set(c, data);
+		while (this.chunks.size > this.#keep) {
+			// Not one that a read still waits for; first one that was read in full, which the guest has.
+			const free = [...this.chunks.keys()].filter((k) => !this.pending.has(k));
+			const old = free.find((k) => (this.#read.get(this.chunks.get(k)!) ?? 0) >= this.chunkSize) ?? free[0];
+			if (old === undefined) break;
+			this.chunks.delete(old);
+		}
 	}
 
 	/**
@@ -2081,7 +2112,8 @@ export class HttpPartsBase implements DiskBase {
 			throw new Error("HTTP disk partSize must be a positive safe integer, with a safe total size");
 		// A distro header describes the whole image, not any one part. Do not
 		// interpret its prefetch/background hints against a part's local size.
-		const opened = await Promise.allSettled(urls.map((url) => HttpBase.open(url, { ...opts, strict: true, prefetch: false, background: false })));
+		const keep = (opts.keep ?? KEEP) / urls.length;
+		const opened = await Promise.allSettled(urls.map((url) => HttpBase.open(url, { ...opts, keep, strict: true, prefetch: false, background: false })));
 		const parts = opened.map((r) => { if (r.status === "rejected") throw r.reason; return r.value; });
 		for (let i = 0; i < parts.length; i++) {
 			const size = parts[i]!.size;
